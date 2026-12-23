@@ -12,22 +12,16 @@
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include <sys/auxv.h>
 
 #ifdef __riscv
 
-/* Detect RISC-V features via /proc/cpuinfo (Linux) */
+/* Detect RISC-V RVV via Linux AT_HWCAP ('V' extension bit) */
 int riscv_has_rvv = 0;
 
 int cpu_arch_init(void) {
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (f) {
-        char buf[1024];
-        while (fgets(buf, sizeof(buf), f))
-            if (strstr(buf, "riscv") || strstr(buf, "rv64"))
-                if (strstr(buf, "v"))
-                    riscv_has_rvv = 1;
-        fclose(f);
-    }
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    riscv_has_rvv = (hwcap & (1UL << ('v' - 'a'))) ? 1 : 0;
     return 0; /* RISC-V baseline always works (scalar) */
 }
 
@@ -90,31 +84,35 @@ static void add_scalar(float *o, const float *a, const float *b, int n) {
 void conv1d_rvv(float *o, const float *x, const float *w, const float *b,
                 int T, int K, int Ci, int Co) {
     int P = K/2;
-    size_t vl;
-    
+    size_t vlmax = __riscv_vsetvlmax_e32m1();
+    vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, vlmax);
+    ptrdiff_t x_stride = (ptrdiff_t)T * (ptrdiff_t)sizeof(float);
+    ptrdiff_t w_stride = (ptrdiff_t)K * (ptrdiff_t)sizeof(float);
+
     for (int oc = 0; oc < Co; oc++) {
         float bias = b ? b[oc] : 0.0f;
+        vfloat32m1_t vbias = __riscv_vfmv_s_f_f32m1(bias, 1);
         for (int oi = 0; oi < T; oi++) {
-            vfloat32m1_t sum = __riscv_vfmv_v_f_f32m1(bias, 1);
-            
-            for (int ic = 0; ic < Ci; ic += vl) {
-                vl = __riscv_vsetvl_e32m1(Ci - ic);
-                
+            vfloat32m1_t sum = vzero;
+
+            for (int ic = 0; ic < Ci; ) {
+                size_t vl = __riscv_vsetvl_e32m1((size_t)(Ci - ic));
+
                 for (int j = 0; j < K; j++) {
                     int ii = oi + j - P;
                     if (ii >= 0 && ii < T) {
-                        vfloat32m1_t xv = __riscv_vle32_v_f32m1(&x[ic*T + ii], vl);
-                        vfloat32m1_t wv = __riscv_vle32_v_f32m1(&w[oc*Ci*K + ic*K + j], vl);
-                        sum = __riscv_vfmacc_vv_f32m1(sum, xv, wv, vl);
+                        vfloat32m1_t xv = __riscv_vlse32_v_f32m1(&x[ic*T + ii], x_stride, vl);
+                        vfloat32m1_t wv = __riscv_vlse32_v_f32m1(&w[oc*Ci*K + ic*K + j], w_stride, vl);
+                        sum = __riscv_vfmacc_vv_f32m1_tu(sum, xv, wv, vl);
                     }
                 }
+                ic += (int)vl;
             }
-            
-            /* Horizontal reduction to scalar */
-            vfloat32m1_t red = __riscv_vfredusum_vs_f32m1_f32m1(sum, sum, vl);
-            float result;
-            __riscv_vse32_v_f32m1(&result, red, 1);
-            o[oc*T+oi] = result;
+
+            /* Horizontal reduction across all accumulated lanes plus scalar bias */
+            size_t red_vl = __riscv_vsetvl_e32m1(Ci > 0 ? (size_t)Ci : 0);
+            vfloat32m1_t red = __riscv_vfredusum_vs_f32m1_f32m1(sum, vbias, red_vl);
+            o[oc*T+oi] = __riscv_vfmv_f_s_f32m1_f32(red);
         }
     }
 }
@@ -124,38 +122,40 @@ void conv1d_rvv(float *o, const float *x, const float *w, const float *b,
  * Note: sinf has no RVV intrinsic, so we use a scalar loop for that part
  */
 void snake_rvv(float *o, const float *x, const float *a, int n, int C) {
-    size_t vl;
-    float tmp[64]; /* Buffer for scalar sinf computation */
-    
-    for (int i = 0; i < n; i += vl) {
-        vl = __riscv_vsetvl_e32m1(n - i);
-        
+    float alpha_buf[64];
+    float sin_buf[64]; /* Buffer for scalar sinf computation */
+
+    for (int i = 0; i < n; ) {
+        size_t rem = (size_t)(n - i);
+        size_t vl = __riscv_vsetvl_e32m1(rem > 64 ? 64 : rem);
+
         /* Load input and alpha values */
         vfloat32m1_t vx = __riscv_vle32_v_f32m1(x + i, vl);
-        
-        /* Build alpha vector (broadcast from scalar, considering channel stride) */
-        /* Alpha values repeat every C elements */
-        float alpha_buf[64];
-        for (size_t k = 0; k < vl && k < 64; k++) {
-            alpha_buf[k] = a[(i + k) % C];
+
+        /* Build alpha vector (alpha values repeat every C elements) */
+        for (size_t k = 0; k < vl; k++) {
+            alpha_buf[k] = a[(i + (int)k) % C];
         }
         vfloat32m1_t va = __riscv_vle32_v_f32m1(alpha_buf, vl);
-        
+
         /* Clamp alpha to minimum value */
         va = __riscv_vfmax_vf_f32m1(va, 1e-6f, vl);
-        
+
         /* Compute alpha * x */
         vfloat32m1_t av = __riscv_vfmul_vv_f32m1(va, vx, vl);
-        
-        /* sinf has no RVV intrinsic — fall back to scalar loop */
-        __riscv_vse32_v_f32m1(tmp, av, vl);
-        for (size_t k = 0; k < vl && k < 64; k++) {
-            float s = sinf(tmp[k]);
-            tmp[k] = tmp[k] + s*s/tmp[k];
+
+        /* sinf has no RVV intrinsic — compute sin(alpha * x)^2 in scalar */
+        __riscv_vse32_v_f32m1(sin_buf, av, vl);
+        for (size_t k = 0; k < vl; k++) {
+            float s = sinf(sin_buf[k]);
+            sin_buf[k] = s * s;
         }
-        
-        vfloat32m1_t res = __riscv_vle32_v_f32m1(tmp, vl);
+
+        vfloat32m1_t vsin2 = __riscv_vle32_v_f32m1(sin_buf, vl);
+        vfloat32m1_t res = __riscv_vfadd_vv_f32m1(
+            vx, __riscv_vfdiv_vv_f32m1(vsin2, va, vl), vl);
         __riscv_vse32_v_f32m1(o + i, res, vl);
+        i += (int)vl;
     }
 }
 
@@ -163,16 +163,15 @@ void snake_rvv(float *o, const float *x, const float *a, int n, int C) {
  * Element-wise addition with RVV vectorization
  */
 void add_rvv(float *o, const float *a, const float *b, int n) {
-    size_t vl;
-    
-    for (int i = 0; i < n; i += vl) {
-        vl = __riscv_vsetvl_e32m1(n - i);
-        
+    for (int i = 0; i < n; ) {
+        size_t vl = __riscv_vsetvl_e32m1((size_t)(n - i));
+
         vfloat32m1_t av = __riscv_vle32_v_f32m1(a + i, vl);
         vfloat32m1_t bv = __riscv_vle32_v_f32m1(b + i, vl);
         vfloat32m1_t res = __riscv_vfadd_vv_f32m1(av, bv, vl);
-        
+
         __riscv_vse32_v_f32m1(o + i, res, vl);
+        i += (int)vl;
     }
 }
 
